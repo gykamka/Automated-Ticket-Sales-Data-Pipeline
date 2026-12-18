@@ -153,11 +153,6 @@ All endpoints accept `?date=YYYY-MM-DD` (default: yesterday).
 | `GET /api/platform_b/sales` | Platform B orders for the day (different field names and date format) |
 | `GET /api/history/daily_total` | Total revenue and order count for the day |
 
-## Roadmap
-
-- [ ] Scheduled daily run (cron / GitHub Actions)
-- [ ] Unit tests for cleaning and day-over-day calculations
-
 ---
 
 <a id="zh"></a>
@@ -291,8 +286,3 @@ python etl_pipeline.py [--date YYYY-MM-DD] [--dry-run]
 | `GET /api/platform_a/orders` | 平台 A 当天的订单 |
 | `GET /api/platform_b/sales` | 平台 B 当天的订单（字段名和日期格式不同） |
 | `GET /api/history/daily_total` | 当天的总收入和订单数 |
-
-## 后续计划
-
-- [ ] 每天定时自动运行（cron / GitHub Actions）
-- [ ] 为数据清洗和环比计算添加单元测试

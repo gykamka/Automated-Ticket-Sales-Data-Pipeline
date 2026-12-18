@@ -16,9 +16,11 @@ Note: Due to data sensitivity and security concerns, this project does not conne
 
 1) mock_server.py: Mock ticketing platform API service (for local demo/testing)  
 
-  Today’s orders (details):  /api/platform_a/orders .   /api/platform_b/sales
-  
-  Yesterday’s summary (baseline): /api/history/yesterday_total
+  Order details for one day:  /api/platform_a/orders   /api/platform_b/sales
+
+  Daily summary (baseline):  /api/history/daily_total
+
+  All endpoints accept ?date=YYYY-MM-DD (default: yesterday).
 
 2) etl_pipeline.py: ETL main pipeline (fetch, clean, merge, analyze, generate report)
 
@@ -26,24 +28,35 @@ Note: Due to data sensitivity and security concerns, this project does not conne
 
 ## 3.How to Run
 
+0）Install dependencies
+
+    pip install -r requirements.txt
+
 1）Start the mock platform server
     
     python mock_server.py
 
-2）Configure email environment variables
-Typically, you must enable SMTP and use an app password / client authorization code (NOT your web login password).
+2）Configure email (Gmail)
 
-Set the environment variables in your current terminal session:
+Gmail requires an App Password instead of your normal password:
+turn on 2-Step Verification, then create one at https://myaccount.google.com/apppasswords.
 
-    export MAIL_USER="your_email@126.com"
-    export MAIL_PASS="your_auth_code"
-    export MAIL_TO="receiver@example.com"
-    export SMTP_HOST="smtp.126.com"
-    export SMTP_PORT="465"
+Copy the template and fill in your own values once; the pipeline reads `.env` automatically
+(`.env` is in `.gitignore`, so your credentials are never committed):
 
-3）Run ETL and send the daily report email
+    cp .env.example .env
+
+3）Run ETL and send the daily report email (reports on yesterday by default)
 
     python etl_pipeline.py
+
+To preview the report without sending email (no email setup needed):
+
+    python etl_pipeline.py --dry-run
+
+To report on a specific day:
+
+    python etl_pipeline.py --date 2026-01-04
 
 
 # 多平台票务数据自动化汇总与日报推送
@@ -59,27 +72,32 @@ Set the environment variables in your current terminal session:
 
 ## 2.项目结构：
 1) mock_server.py：模拟票务平台 API 服务（用于本地演示）
-今日明细：/api/platform_a/orders、/api/platform_b/sales   昨日汇总：/api/history/yesterday_total
+单日明细：/api/platform_a/orders、/api/platform_b/sales   单日汇总：/api/history/daily_total（均支持 ?date=YYYY-MM-DD，默认昨天）
 
 2) etl_pipeline.py：ETL 主流程（拉取、清洗、合并、分析、生成日报）
 
 3) email_sender.py：邮件发送模块（SMTP），使用环境变量读取邮箱配置
 
 ## 3.如何运行
+0）安装依赖
+
+    pip install -r requirements.txt
+
 1）启动模拟平台
     
     python mock_server.py
-2）配置邮件环境变量
+2）配置邮箱（Gmail）
 
-通常需要开启 SMTP 并使用“授权码/客户端密码”，不要用网页登录密码。
-    在当前终端设置环境变量：
+Gmail 需要使用“应用专用密码”（App Password），不是登录密码：先开启两步验证，再到 https://myaccount.google.com/apppasswords 生成。
 
-    export MAIL_USER="your_email@126.com"
-    export MAIL_PASS="your_auth_code"
-    export MAIL_TO="receiver@example.com"
-    export SMTP_HOST="smtp.126.com"
-    export SMTP_PORT="465"
-    
-3）运行ETL并发送日报邮件
+复制模板并填写一次即可，程序会自动读取 `.env`（该文件已在 `.gitignore` 中，不会被上传）：
+
+    cp .env.example .env
+
+3）运行ETL并发送日报邮件（默认统计昨天）
 
     python etl_pipeline.py
+
+只预览日报、不发邮件（无需配置邮箱）：
+
+    python etl_pipeline.py --dry-run

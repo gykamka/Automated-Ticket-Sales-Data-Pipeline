@@ -1,158 +1,269 @@
+"""
+Daily ticket sales ETL.
+
+Extract   - pull one day of orders from two ticketing platforms
+Transform - map both schemas onto one table and merge
+Analyze   - compute totals and day-over-day change vs. the previous day
+Load      - format a daily report and email it
+
+Usage:
+    python etl_pipeline.py                     # report for yesterday, send email
+    python etl_pipeline.py --dry-run           # print the report only
+    python etl_pipeline.py --date 2026-01-04   # report for a specific day
+"""
+import argparse
+import os
+import sys
+from datetime import date, datetime, timedelta
+
 import pandas as pd
 import requests
-from datetime import datetime
+from dotenv import load_dotenv
+
 from email_sender import send_email
 
-# ==========================================
-# 1. Extract (fetch data from API)
-# ==========================================
-def fetch_data(url):
-    try:
-        print(f"Connecting: {url} ...")
-        response = requests.get(url, timeout=5)
-        if response.status_code == 200:
-            data = response.json()
-            print(f"Success, {len(data)} orders were retrieved!")
-            return data
-        else:
-            print(f"Error: {response.status_code}")
-            return []
-    except Exception as e:
-        print(f"Failed! Please check: {e}")
-        return []
+# Read settings (email account etc.) from a local .env file if present.
+# Variables already set in the shell take precedence.
+load_dotenv()
 
-# ===============================
-# 2. Transform (Cleaning data)
-# ===============================
-def process_data(data_a, data_b):
-    df_list = []
+API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:5001")
 
-    # --- Platform A ---
-    if data_a:
-        df_a = pd.DataFrame(data_a)
-        # rename columns
-        df_a = df_a.rename(columns={
+# Each platform's endpoint and how its fields map onto the unified schema
+PLATFORMS = {
+    "Platform_A": {
+        "path": "/api/platform_a/orders",
+        "columns": {
             "order_id": "Order_ID",
             "purchase_time": "Time",
-            "show_name": "Show",          
-            "total_price": "Revenue",   
+            "show_name": "Show",
+            "qty": "Tickets",
+            "total_price": "Revenue",
             "discount_type": "Discount",
-            "customer_mobile": "Phone"
-        })
-        df_a = df_a[["Order_ID", "Time", "Show", "Revenue", "Discount"]]
-        df_a["Source"] = "Platform_A"
-        df_list.append(df_a)
-
-    # --- Platform B ---
-    if data_b:
-        df_b = pd.DataFrame(data_b)
-    
-        df_b = df_b.rename(columns={
-            "trans_id": "Order_ID",       
+        },
+    },
+    "Platform_B": {
+        "path": "/api/platform_b/sales",
+        "columns": {
+            "trans_id": "Order_ID",
             "created_at": "Time",
-            "event": "Show",              
-            "pay_final": "Revenue",      
-            "promo": "Discount"           
-        })
-        
-        # Handling differences in time formats
-        df_b["Time"] = pd.to_datetime(df_b["Time"])
-        
-        df_b = df_b[["Order_ID", "Time", "Show", "Revenue", "Discount"]]
-        df_b["Source"] = "Platform_B"
-        df_list.append(df_b)
+            "event": "Show",
+            "tickets_num": "Tickets",
+            "pay_final": "Revenue",
+            "promo": "Discount",
+        },
+    },
+}
+UNIFIED_COLUMNS = ["Order_ID", "Time", "Show", "Tickets", "Revenue", "Discount", "Source"]
+HISTORY_PATH = "/api/history/daily_total"
 
-    # merge data
-    if df_list:
-        final_df = pd.concat(df_list, ignore_index=True)
-        final_df["Time"] = pd.to_datetime(final_df["Time"])
-        return final_df
-    else:
-        return pd.DataFrame()
-def fetch_yesterday_baseline():
-    """Retrieve yesterday's summary data from the API"""
-    url = "http://127.0.0.1:5001/api/history/yesterday_total"
+
+# ==========================================
+# 1. Extract
+# ==========================================
+def fetch_json(path, report_date):
+    """GET an endpoint for one date. Returns parsed JSON, or None on failure."""
+    url = f"{API_BASE_URL}{path}"
+    params = {"date": report_date.isoformat()}
     try:
-        response = requests.get(url, timeout=5)
-        if response.status_code == 200:
-            return response.json() # {'total_revenue': 123, 'total_orders': 50}
-    except:
-        pass
-    return None 
+        response = requests.get(url, params=params, timeout=5)
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as err:
+        print(f"  ! Failed to fetch {url}: {err}", file=sys.stderr)
+        return None
+
+
+def extract(report_date):
+    """Fetch every platform's orders. Returns ({source: orders}, [failed sources])."""
+    raw, failed = {}, []
+    for source, cfg in PLATFORMS.items():
+        print(f"Fetching {source} orders for {report_date} ...")
+        data = fetch_json(cfg["path"], report_date)
+        if data is None:
+            failed.append(source)
+        else:
+            print(f"  {len(data)} orders")
+            raw[source] = data
+    return raw, failed
+
+
+# ===============================
+# 2. Transform
+# ===============================
+def transform(raw):
+    """Map each platform onto the unified schema and merge into one DataFrame.
+
+    Fields not listed in the column mapping (e.g. customer phone numbers)
+    are dropped, so no personal data reaches the report.
+    """
+    frames = []
+    for source, records in raw.items():
+        if not records:
+            continue
+        mapping = PLATFORMS[source]["columns"]
+        df = pd.DataFrame(records).rename(columns=mapping)[list(mapping.values())]
+        df["Source"] = source
+        frames.append(df)
+
+    if not frames:
+        return pd.DataFrame(columns=UNIFIED_COLUMNS)
+
+    merged = pd.concat(frames, ignore_index=True)
+    # Platforms use different time formats ("2026-01-04 10:00:00" vs "2026/01/04 10:00:00")
+    merged["Time"] = pd.to_datetime(merged["Time"], format="mixed")
+    merged["Revenue"] = merged["Revenue"].astype(float)
+    merged["Tickets"] = merged["Tickets"].astype(int)
+    return merged[UNIFIED_COLUMNS]
+
 
 # ====================
-# 3. Load & Analyze 
+# 3. Analyze
 # ====================
-def generate_report(df, baseline_data):
-    if df.empty:
-        print("No data available.")
-        return
+def pct_change(current, previous):
+    """Percentage change, or None when there is no usable baseline."""
+    if not previous:
+        return None
+    return (current - previous) / previous * 100
 
-    # today's data
-    today_revenue = df["Revenue"].sum()
-    today_orders = len(df)
-    
-    # yesterday's data 
-    if baseline_data:
-        yest_revenue = baseline_data['total_revenue']
-        yest_orders = baseline_data['total_orders']
-        
-        # growth rate
-        rev_diff_pct = ((today_revenue - yest_revenue) / yest_revenue) * 100 if yest_revenue else 0
-        order_diff = today_orders - yest_orders
-        
-    
+
+def compute_metrics(df, baseline):
+    """Headline numbers and breakdowns for the report."""
+    revenue = float(df["Revenue"].sum())
+    orders = len(df)
+    prev_revenue = baseline["total_revenue"] if baseline else None
+    prev_orders = baseline["total_orders"] if baseline else None
+
+    return {
+        "revenue": revenue,
+        "orders": orders,
+        "tickets": int(df["Tickets"].sum()),
+        "prev_revenue": prev_revenue,
+        "prev_orders": prev_orders,
+        "revenue_change_pct": pct_change(revenue, prev_revenue),
+        "orders_change_pct": pct_change(orders, prev_orders),
+        "by_show": df.groupby("Show")["Revenue"].sum().sort_values(ascending=False),
+        "by_source": df.groupby("Source")["Revenue"].sum().sort_values(ascending=False),
+    }
+
+
+# ====================
+# 4. Report
+# ====================
+def _money(value):
+    return f"${value:,.2f}"
+
+
+def _change(pct):
+    return "n/a" if pct is None else f"{pct:+.1f}%"
+
+
+def _share(value, total):
+    return f"{value / total * 100:.1f}%" if total else "n/a"
+
+
+def format_report(metrics, report_date, warnings=()):
+    """Render the metrics as a plain-text report.
+
+    One item per line ("Label: value (detail)") rather than aligned columns,
+    so it stays readable in email clients that use proportional fonts.
+    """
+    prev_day = report_date - timedelta(days=1)
+    total = metrics["revenue"]
+
+    if metrics["prev_revenue"] is None:
+        revenue_line = f"- Revenue: {_money(total)} (previous day: n/a)"
+        orders_line = f"- Orders: {metrics['orders']:,} (previous day: n/a)"
     else:
-        # if no yesterday's data
-        yest_revenue = 0
-        yest_orders = 0
-        rev_diff_pct = 0
-        order_diff = 0
-  
+        revenue_line = (
+            f"- Revenue: {_money(total)} "
+            f"({_change(metrics['revenue_change_pct'])} vs. {_money(metrics['prev_revenue'])})"
+        )
+        orders_line = (
+            f"- Orders: {metrics['orders']:,} "
+            f"({_change(metrics['orders_change_pct'])} vs. {metrics['prev_orders']:,})"
+        )
 
-    # print 
-    lines = []
-    lines.append("="*40)
-    lines.append(f"Daily Sales Report ({datetime.now().strftime('%Y-%m-%d')})")
-    lines.append("="*40)
-    lines.append("1. Performance Vs. Yesterday (Data from API):")
-    lines.append(f"Revenue:    ${today_revenue:,.2f}  (Prev: ${yest_revenue:,.2f} | {rev_diff_pct:+.2f}%)")
-    lines.append(f"Orders:     {today_orders}          (Prev: {yest_orders}       | {order_diff:+d})")
-    lines.append("-"*30)
-    lines.append("2. Breakdown by Show:")
-    lines.append(df.groupby("Show")["Revenue"].sum().sort_values(ascending=False).to_string())
+    lines = [
+        f"Daily Ticket Sales Report: {report_date:%a, %b %d, %Y}",
+        f"Compared with {prev_day:%a, %b %d, %Y}",
+    ]
+    if warnings:
+        lines += ["", "WARNINGS"] + [f"- {w}" for w in warnings]
+
+    lines += [
+        "",
+        "SUMMARY",
+        revenue_line,
+        orders_line,
+        f"- Tickets sold: {metrics['tickets']:,}",
+        "",
+        "REVENUE BY SHOW",
+    ]
+    lines += [
+        f"- {show}: {_money(value)} ({_share(value, total)})"
+        for show, value in metrics["by_show"].items()
+    ]
+    lines += ["", "REVENUE BY PLATFORM"]
+    lines += [
+        f"- {source.replace('_', ' ')}: {_money(value)} ({_share(value, total)})"
+        for source, value in metrics["by_source"].items()
+    ]
+    lines += ["", "-- Generated automatically by the ticket sales pipeline."]
+    return "\n".join(lines)
 
 
-    report_text = "\n".join(lines)
-    print(report_text)
-    return report_text
+# ====================
+# Main
+# ====================
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Build and email the daily ticket sales report.")
+    parser.add_argument(
+        "--date",
+        type=date.fromisoformat,
+        default=date.today() - timedelta(days=1),
+        help="Sales day to report on, YYYY-MM-DD (default: yesterday)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the report without sending email",
+    )
+    return parser.parse_args(argv)
 
+
+def main(argv=None):
+    args = parse_args(argv)
+    report_date = args.date
+
+    raw, failed = extract(report_date)
+    df = transform(raw)
+    if df.empty:
+        print("No sales data retrieved; report not generated.", file=sys.stderr)
+        return 1
+
+    print("Fetching previous-day baseline ...")
+    baseline = fetch_json(HISTORY_PATH, report_date - timedelta(days=1))
+
+    warnings = [f"{src} data unavailable; totals exclude it." for src in failed]
+    if baseline is None:
+        warnings.append("Previous-day baseline unavailable; changes not computed.")
+
+    report = format_report(compute_metrics(df, baseline), report_date, warnings)
+    print()
+    print(report)
+
+    if args.dry_run:
+        print("\nDry run: email not sent.")
+        return 0
+
+    try:
+        send_email(subject=f"Daily Ticket Sales Report - {report_date:%Y-%m-%d}", body=report)
+    except Exception as err:  # report already printed; surface the email failure clearly
+        print(f"\nEmail not sent: {err}", file=sys.stderr)
+        return 1
+    print("\nEmail sent.")
+    return 0
 
 
 if __name__ == "__main__":
-    # 1. today's data
-    url_a = "http://127.0.0.1:5001/api/platform_a/orders"
-    url_b = "http://127.0.0.1:5001/api/platform_b/sales"
-    
-    raw_a = fetch_data(url_a)
-    raw_b = fetch_data(url_b)
-    
-    # 2. yesterday's data
-    print(" Fetching historical baseline from Server...")
-    yesterday_data = fetch_yesterday_baseline()
-    
-    # 3. report
-    clean_df = process_data(raw_a, raw_b)
-    generate_report(clean_df, yesterday_data)
-    report_text = generate_report(clean_df, yesterday_data)
-
-    # 4.send email
-    if report_text:   # Prevent sending empty emails when there is no data.
-        send_email(
-            subject=f"Daily Sales Report - {datetime.now().strftime('%Y-%m-%d')}",
-            body=report_text
-        )
-        print("Email sent!")
-    else:
-        print("No report generated, email not sent.")
-        
+    sys.exit(main())
